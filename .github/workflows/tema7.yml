@@ -1,0 +1,120 @@
+name: tema7-api
+
+# Práctica del Tema 7: calidad en cada PR, despliegue con OIDC al fusionar a main
+# y eliminación manual al terminar (Actions → tema7-api → Run workflow → eliminar).
+on:
+  pull_request:
+    branches: [main]
+    paths: ["app/**", "aws/**", ".github/workflows/tema7.yml"]
+  push:
+    branches: [main]
+    paths: ["app/**", "aws/**", ".github/workflows/tema7.yml"]
+  workflow_dispatch:
+    inputs:
+      accion:
+        description: "desplegar o eliminar"
+        type: choice
+        options: [desplegar, eliminar]
+        default: desplegar
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  STACK: tema7-api
+
+jobs:
+  calidad:
+    if: github.event_name != 'workflow_dispatch' || inputs.accion == 'desplegar'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install pytest cfn-lint
+      - name: Pruebas unitarias
+        run: pytest -q app/tests
+      - name: Lint de infraestructura como código
+        run: cfn-lint app/template.yaml aws/tema7-guardrails.yaml
+
+  desplegar:
+    needs: calidad
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: tema7            # puerta de aprobación opcional (Settings → Environments)
+    permissions:
+      id-token: write             # permite pedir el token OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Credenciales temporales vía OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: tema7-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: ¿Quién soy en AWS?
+        run: aws sts get-caller-identity
+
+      - name: Construir
+        working-directory: app
+        run: sam build
+
+      - name: Desplegar con etiquetas de costo
+        working-directory: app
+        run: |
+          sam deploy \
+            --stack-name "$STACK" \
+            --s3-bucket "${{ vars.ARTIFACTS_BUCKET }}" \
+            --s3-prefix tema7 \
+            --region "$AWS_REGION" \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset --no-fail-on-empty-changeset \
+            --parameter-overrides "Version=${GITHUB_SHA::7}" \
+            --tags curso=cloud-devops tema=7 alumno=${{ github.repository_owner }}
+
+      - name: Prueba de humo
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+                --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          RESP=$(curl -fsS --retry 5 --retry-delay 3 "$URL")
+          echo "$RESP"
+          echo "$RESP" | grep -q "${GITHUB_SHA::7}"
+          {
+            echo "## API desplegada"
+            echo ""
+            echo "URL: $URL"
+            echo ""
+            echo '```json'
+            echo "$RESP"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  eliminar:
+    if: github.event_name == 'workflow_dispatch' && inputs.accion == 'eliminar'
+    runs-on: ubuntu-latest
+    environment: tema7
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: tema7-eliminar-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Eliminar la pila de la API
+        run: |
+          aws cloudformation delete-stack --stack-name "$STACK"
+          aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+          echo "Pila $STACK eliminada." >> "$GITHUB_STEP_SUMMARY"
