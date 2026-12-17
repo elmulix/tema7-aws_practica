@@ -41,7 +41,8 @@ jobs:
 
   desplegar:
     needs: calidad
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # Solo despliega si el repositorio ya tiene configurado el rol (evita fallar en el repo plantilla)
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AWS_ROLE_ARN != ''
     runs-on: ubuntu-latest
     environment: tema7            # puerta de aprobación opcional (Settings → Environments)
     permissions:
@@ -101,7 +102,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   eliminar:
-    if: github.event_name == 'workflow_dispatch' && inputs.accion == 'eliminar'
+    if: github.event_name == 'workflow_dispatch' && inputs.accion == 'eliminar' && vars.AWS_ROLE_ARN != ''
     runs-on: ubuntu-latest
     environment: tema7
     permissions:
