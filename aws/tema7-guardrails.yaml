@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Tema 7 (UNIR) - Guardrails de la practica: presupuesto con alertas,
+  confianza OIDC con GitHub, rol de despliegue con minimo privilegio
+  y bucket de artefactos. Se crea UNA vez en la cuenta del alumno.
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Description: Tu usuario de GitHub (duenio del fork), p. ej. mi-usuario
+  GitHubRepo:
+    Type: String
+    Default: tema7-aws_practica
+    Description: Nombre de tu fork (por defecto, el mismo del repositorio del curso)
+  AlertEmail:
+    Type: String
+    Description: Correo que recibira las alertas del presupuesto
+  BudgetUSD:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Presupuesto mensual en USD
+  CreateOIDCProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: >-
+      Use "false" si tu cuenta ya tiene el proveedor
+      token.actions.githubusercontent.com (por ejemplo, de una practica anterior)
+
+Conditions:
+  CrearProveedor: !Equals [!Ref CreateOIDCProvider, "true"]
+
+Resources:
+  # 1. Confianza: GitHub como proveedor de identidad (OIDC)
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CrearProveedor
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      Tags:
+        - { Key: curso, Value: cloud-devops }
+        - { Key: tema, Value: "7" }
+
+  # 2. Bucket privado para los paquetes que sube SAM
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "tema7-artefactos-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: borrar-artefactos-viejos
+            Status: Enabled
+            ExpirationInDays: 7
+      Tags:
+        - { Key: curso, Value: cloud-devops }
+        - { Key: tema, Value: "7" }
+
+  # 3. Rol que asume el pipeline. Solo lo puede usar TU repositorio
+  #    y solo desde el ambiente "tema7" de GitHub.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: tema7-github-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CrearProveedor
+                - !Ref GitHubOIDCProvider
+                - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  # Formato clasico y formato con IDs inmutables (ver README del repo)
+                  - !Sub "repo:${GitHubOwner}/${GitHubRepo}:environment:tema7"
+                  - !Sub "repo:${GitHubOwner}@*/${GitHubRepo}@*:environment:tema7"
+      Policies:
+        - PolicyName: tema7-minimo-privilegio
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PilaDeLaPractica
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/tema7-api/*"
+              - Sid: TransformacionSAM
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
+              - Sid: LecturaGeneralCloudFormation
+                Effect: Allow
+                Action:
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:GetTemplateSummary
+                Resource: "*"
+              - Sid: Artefactos
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt ArtifactsBucket.Arn
+                  - !Sub "${ArtifactsBucket.Arn}/*"
+              - Sid: FuncionesDeLaPractica
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:tema7-*"
+              - Sid: RolesDeLaPractica
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:ListRoleTags
+                  - iam:PutRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:DetachRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/tema7-api-*"
+              - Sid: SoloPoliticaBasicaDeLambda
+                Effect: Allow
+                Action: iam:AttachRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/tema7-api-*"
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+              - Sid: PasarRolSoloALambda
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/tema7-api-*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Sid: ApiGatewayHttp
+                Effect: Allow
+                Action: apigateway:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*"
+              - Sid: LogsDeLaPractica
+                Effect: Allow
+                Action: logs:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/tema7-*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/tema7-*:*"
+              - Sid: ListarLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+      Tags:
+        - { Key: curso, Value: cloud-devops }
+        - { Key: tema, Value: "7" }
+
+  # 4. Presupuesto: alerta al 80% real y al 100% pronosticado
+  Presupuesto:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: tema7-presupuesto
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+
+Outputs:
+  DeployRoleArn:
+    Description: Copiar a la variable AWS_ROLE_ARN del repositorio
+    Value: !GetAtt DeployRole.Arn
+  ArtifactsBucketName:
+    Description: Copiar a la variable ARTIFACTS_BUCKET del repositorio
+    Value: !Ref ArtifactsBucket
