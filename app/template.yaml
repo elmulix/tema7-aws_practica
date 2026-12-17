@@ -1,0 +1,47 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Tema 7 (UNIR) - API serverless desplegada por GitHub Actions con OIDC
+
+Parameters:
+  Version:
+    Type: String
+    Default: local
+    Description: Commit desplegado (lo envia el pipeline)
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]       # Graviton: mejor precio-rendimiento
+    MemorySize: 128
+    Timeout: 5
+
+Resources:
+  HolaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: tema7-hola
+      Handler: app.handler
+      CodeUri: src/
+      Environment:
+        Variables:
+          VERSION: !Ref Version
+      Events:
+        Raiz:
+          Type: HttpApi
+          Properties:
+            Path: /
+            Method: GET
+
+  # Log group explicito: retencion corta para no acumular costo
+  HolaLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/tema7-hola
+      RetentionInDays: 7
+
+Outputs:
+  ApiUrl:
+    Description: URL publica de la API
+    Value: !Sub "https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com/"
